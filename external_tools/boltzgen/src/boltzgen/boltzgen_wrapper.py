@@ -11,7 +11,7 @@ import yaml
 import bittensor as bt
 import pandas as pd
 
-from utils import get_sequence_from_protein_code, seq_hash
+from utils import seq_hash
 from boltzgen.cli.boltzgen import (
     build_parser,
     configure_command,
@@ -105,7 +105,7 @@ class BoltzgenWrapper:
         bt.logging.debug(f"Unique sequences: {unique_sequences}")
         return unique_sequences
 
-    def _create_yaml_content(self, design_sequence: str, target_sequence: str, target: str) -> str:
+    def _create_yaml_content(self, design_sequence: str, target_sequence: str = "", target: str = "") -> str:
         """Create YAML content for Boltzgen prediction."""
         return f"""entities:
 - file:
@@ -127,10 +127,9 @@ class BoltzgenWrapper:
 
     def _write_yaml_files(self):
         """Write YAML input files for each unique sequence and target."""
-        for target, clip_interval in zip(self.subnet_config['nanobody_target'], self.subnet_config['nanobody_target_clip_interval']):
-            protein_sequence = get_sequence_from_protein_code(target, clip_interval)
+        for target in self.subnet_config['nanobody_target']:
             for seq, ids in self.unique_sequences.items():
-                yaml_content = self._create_yaml_content(seq, protein_sequence, target)
+                yaml_content = self._create_yaml_content(seq, "", target)
                 record_id = seq_hash(seq)
                 yaml_path = os.path.join(self.input_dir, f"{record_id}_{target}_input.yaml")
                 with open(yaml_path, "w") as f:
