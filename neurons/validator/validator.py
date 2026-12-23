@@ -17,12 +17,12 @@ sys.path.append(BASE_DIR)
 from auto_updater import AutoUpdater
 from config.config_loader import load_config
 
-from utils import get_challenge_params_from_blockhash, inference, QuicknetBittensorDrandTimelock
+from utils import get_challenge_params_from_blockhash, inference
 from utils.stage_timer import stage
 from neurons.validator.chain import ChainClient
-from neurons.validator.setup import get_config, setup_logging, check_registration, setup_github_auth
+from neurons.validator.setup import get_config, setup_logging, check_registration
 from neurons.validator.weights import set_weights
-from neurons.validator.commitments import gather_and_decrypt_commitments
+from neurons.validator.commitments import gather_commitments
 from neurons.validator.molecule_validity import validate_molecules_and_calculate_entropy
 from neurons.validator.nanobody_validity import validate_nanobodies
 from neurons.validator.ranking import calculate_scores_for_type, rank_uids
@@ -40,8 +40,6 @@ except Exception as e:
 # Initialize global components (lazy loading for models)
 boltz = None
 boltzgen = None
-btd = QuicknetBittensorDrandTimelock()
-GITHUB_HEADERS = {}
 
 async def process_epoch(config, current_block, metagraph, chain):
     """
@@ -89,9 +87,9 @@ async def process_epoch(config, current_block, metagraph, chain):
         bt.logging.info(f"Scoring using small molecule target: {small_molecule_target} and nanobody target: {nanobody_target}")
 
         if not config.local_input_file:
-            with stage("gather_and_decrypt_commitments"):
-                uid_to_data, current_commitments, decrypted_submissions, push_timestamps = await gather_and_decrypt_commitments(
-                    chain, metagraph, config.netuid, start_block, current_block, config, GITHUB_HEADERS, btd
+            with stage("gather_commitments"):
+                uid_to_data = await gather_commitments(
+                    chain, metagraph, start_block, current_block, config
                 )
         else:
             from utils import read_local_input_file
@@ -108,7 +106,6 @@ async def process_epoch(config, current_block, metagraph, chain):
                 "nanobody_scores": [[] for _ in range(len(nanobody_target))],
                 "entropy": None,
                 "block_submitted": uid_to_data[uid].get("block_submitted"),
-                "push_time": uid_to_data[uid].get("push_time", '')
             }
             for uid in uid_to_data
         }
@@ -286,8 +283,6 @@ async def main(config):
             bt.logging.error(f"Wallet/registration check failed: {e}")
             sys.exit(1)
 
-    setup_github_auth(GITHUB_HEADERS)
-
     # Auto-updater setup
     if os.environ.get('AUTO_UPDATE') == '1':
         updater = AutoUpdater(logger=bt.logging)
@@ -323,7 +318,7 @@ async def main(config):
                     current_block = target_block
 
             metagraph = await chain.call(
-                lambda st: st.metagraph(config.netuid), timeout_s=30
+                lambda st: st.metagraph(config.netuid, block=current_block), timeout_s=30
             )
 
             # Epoch end - process and set weights
