@@ -192,21 +192,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Fetch exact timelock source; validate commit before replacing old checkout.
-# ---------------------------------------------------------------------------
-TIMELOCK_COMMIT="23fe963f17175e413b7434180d2d0d0776722f1f"
-TIMELOCK_DIR="$NOVA_ROOT/external_tools/timelock"
-TIMELOCK_TEMP="$NOVA_ROOT/external_tools/timelock.clone.$$"
-log 'Cloning pinned timelock source'
-git clone --quiet https://github.com/ideal-lab5/timelock.git "$TIMELOCK_TEMP"
-git -C "$TIMELOCK_TEMP" checkout --quiet --detach "$TIMELOCK_COMMIT"
-[[ "$(git -C "$TIMELOCK_TEMP" rev-parse HEAD)" == "$TIMELOCK_COMMIT" ]] || \
-  die 'Timelock Git commit mismatch'
-rm -rf -- "$TIMELOCK_DIR"
-mv -- "$TIMELOCK_TEMP" "$TIMELOCK_DIR"
-
-# ---------------------------------------------------------------------------
-# 7. Create virtual environment, then install Python dependencies.
+# 6. Create virtual environment, then install Python dependencies.
 # WARNING: like your previous script, this replaces the existing .venv.
 # ---------------------------------------------------------------------------
 log 'Creating a fresh NOVA virtual environment'
@@ -234,33 +220,7 @@ log "Installing PyTorch CUDA $CUDA_VERSION packages"
   'certifi==2026.10.19' 'requests>=2.33.0,<3.0'
 
 # ---------------------------------------------------------------------------
-# 8. Build pinned timelock's native Python wrapper, then install local Python wheel.
-# ---------------------------------------------------------------------------
-log 'Building timelock wasm Python wrapper'
-export PYO3_CROSS_PYTHON_VERSION="$PYTHON_VERSION"
-(
-  cd "$TIMELOCK_DIR/wasm"
-  # Upstream script invokes `cargo build ...` then `maturin develop ...`.
-  bash ./wasm_build_py.sh
-)
-"$VENV_PY" -c 'import timelock_wasm_wrapper; print("timelock wrapper import OK")'
-
-log 'Building and installing local timelock Python wheel'
-"$UV_BIN" pip install --python "$VENV_PY" \
-  'build==1.3.0' 'setuptools==80.9.0' 'wheel==0.45.1'
-(
-  cd "$TIMELOCK_DIR/py"
-  rm -rf -- dist
-  "$VENV_PY" -m build --wheel --no-isolation
-  wheels=(dist/*.whl)
-  [[ ${#wheels[@]} -eq 1 ]] || die 'Expected exactly one locally built timelock wheel'
-  # The native wrapper was already installed by `maturin develop`.
-  "$UV_BIN" pip install --python "$VENV_PY" --no-deps "${wheels[0]}"
-)
-"$VENV_PY" -c 'import timelock; print("Local timelock import OK")'
-
-# ---------------------------------------------------------------------------
-# 9. Preserve the deliberate async-substrate-interface cyscale override.
+# 7. Preserve the deliberate async-substrate-interface cyscale override.
 # NOTE: Bittensor 10.4.1 declares cyscale==0.4.0; this is a deliberate conflict.
 # ---------------------------------------------------------------------------
 log 'Applying intentional cyscale override'
@@ -268,7 +228,7 @@ log 'Applying intentional cyscale override'
 "$UV_BIN" pip install --python "$VENV_PY" --reinstall 'cyscale==0.5.0'
 
 # ---------------------------------------------------------------------------
-# 10. Build patched bittensor-drand and replace the regular wheel LAST.
+# 8. Build patched bittensor-drand and replace the regular wheel LAST.
 # ---------------------------------------------------------------------------
 build_patched_bittensor_drand() (
   set -Eeuo pipefail
@@ -337,7 +297,7 @@ PY
 from importlib.metadata import version
 import bittensor_drand
 assert version("bittensor-drand") == "1.3.0", version("bittensor-drand")
-assert callable(bittensor_drand.get_encrypted_commit)
+assert callable(bittensor_drand.encrypt_at_round)
 print("Patched bittensor-drand package loaded:", bittensor_drand.__file__)
 PY
   log "Patched wheel: $wheel"
@@ -346,7 +306,7 @@ PY
 build_patched_bittensor_drand
 
 # ---------------------------------------------------------------------------
-# 11. Final validation and model weights.
+# 9. Final validation and model weights.
 # ---------------------------------------------------------------------------
 log 'Validating core package versions'
 "$VENV_PY" - <<'PY'

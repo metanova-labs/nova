@@ -29,9 +29,6 @@ cd nova
 SUBTENSOR_NETWORK="wss://entrypoint-finney.opentensor.ai:443" # or your chosen node
 BT_NO_PARSE_CLI_ARGS=false # false to enable parsing of CLI args
 
-# GitHub authentication
-GITHUB_TOKEN="your_personal_access_token"
-
 # Parallel inference settings:
 # The values are illustrative, but should work for most machines 
 # you can use tools/calibrate_perf.py to get the most optimal values for you specific environment
@@ -41,15 +38,9 @@ NOVA_BOLTZGEN_GPUS=1
 NOVA_BOLTZ_THREADS=1
 NOVA_MAX_CONCURRENT_TNP=8
 
-# GitHub configs - FOR MINERS
-GITHUB_REPO_NAME="repo-name"
-GITHUB_REPO_BRANCH="repo-branch"
-GITHUB_REPO_OWNER="repo-owner"
-GITHUB_REPO_PATH="" # path within repo or ""
-
 # For validators
 VALIDATOR_API_KEY="your_api_key"
-AUTO_UPDATE="1" # Set to "0" to disable auto-updates (not recommended)
+AUTO_UPDATE="0" # Set to "1" to follow main
 ```
 
 3. Install dependencies:
@@ -64,8 +55,8 @@ AUTO_UPDATE="1" # Set to "0" to disable auto-updates (not recommended)
 source .venv/bin/activate
 
 # Run your script:
-# miner:
-python3 neurons/miner.py --wallet.name <your_wallet> --wallet.hotkey <your_hotkey> --logging.info
+# Miner submits on mainnet each epoch and pays transaction fees.
+python3 neurons/miner/miner.py --netuid 68 --wallet.name <your_wallet> --wallet.hotkey <your_hotkey> --logging.info
 
 # validator:
 python3 neurons/validator/validator.py --wallet.name <your_wallet> --wallet.hotkey <your_hotkey> --logging.debug
@@ -78,12 +69,19 @@ The project uses several configuration files:
 - `requirements/`: Dependency specifications for different environments
 - Command-line arguments for runtime configuration
 
-### GitHub Authentication
+### Compound commitments
 
-Set up GitHub authentication:
-1. Create a [Personal Access Token](https://github.com/settings/personal-access-tokens/new) on GitHub
-2. For validators: No specific permissions needed (read-only access)
-3. For miners: Grant repository access permissions for your submission repository
+The miner submits one time-locked answer for molecules and nanobodies on mechanism 0, channel 0.
+The registered hotkey's coldkey signs the transaction. Keep signing keys off untrusted machines.
+
+The example miner submits placeholder candidates once per epoch. Each successful write, including a replacement,
+costs the channel's current burn plus the network fee. `--max-burn-rao` defaults to 0 and
+limits the burn per write, excluding network fees. The miner leaves 16 blocks for inclusion.
+
+The validator reads the last write and the chain's revealed answer at the epoch boundary.
+The write must be after the start block and before the final ten blocks. The answer must
+be revealed in the closing window by the boundary. Ties use the submission block, then UID.
+A late replacement invalidates that hotkey's entry.
 
 ## For Validators
 

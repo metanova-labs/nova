@@ -23,12 +23,16 @@ def get_config():
     parser.add_argument('--test_mode', action='store_true', 
                        help='Run test validator without setting weights')
     parser.add_argument('--local_input_file', type=str, default=None, 
-                       help='Path to local input file, enables local mode (doesnt get data from chain)')
+                       help='Local input file for test mode')
     parser.add_argument('--remote_weights', action='store_true', 
                        help='Use remote wallet instead of local wallet. Only possible when emission override is enabled in config and an external process is setting weights.')
 
     bt.logging.add_args(parser)
     config = bt.Config(parser)
+    if config.test_mode is None:
+        parser.error("Set BT_NO_PARSE_CLI_ARGS=false to enable validator arguments")
+    if config.local_input_file and not config.test_mode:
+        parser.error("--local_input_file requires --test_mode")
     config.netuid = 68
     config.network = os.environ.get("SUBTENSOR_NETWORK")
     node = SubstrateInterface(url=config.network)
@@ -72,11 +76,3 @@ async def check_registration(wallet, chain, netuid):
 
     if (myStake < 1000):
         bt.logging.warning(f"Hotkey has less than 1000 stake, unable to validate")
-
-def setup_github_auth(github_headers):
-    """Setup GitHub authentication headers"""
-    if os.environ.get('GITHUB_TOKEN'):
-        bt.logging.info("GitHub authentication token found")
-        github_headers['Authorization'] = f"token {os.environ['GITHUB_TOKEN']}"
-    else:
-        bt.logging.warning("No GITHUB_TOKEN found. Using unauthenticated requests. For better performance and higher rate limits, add 'GITHUB_TOKEN=your_personal_access_token' to your .env file.")

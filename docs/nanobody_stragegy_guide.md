@@ -294,7 +294,7 @@ As software engineers, your competitive edge is in building robust, automated pi
 - **Batch generation:** Generate hundreds of candidates per target, not a handful. GPU time is the bottleneck — optimize batch sizes and parallelize across cards.
 - **Automated filtering:** Wire up all validity checks (Layer 1 + Layer 2) as a local screening step before submission. Reject invalid sequences before they waste your submission slot.
 - **Metric-aware selection:** Build a selection algorithm that mimics rank-sum scoring across your candidate pool. Select the submission batch that minimizes expected worst-metric rank.
-- **Timing:** Submissions close 10 blocks before epoch end. Don't wait until the last minute — your commit must be timelock-encrypted, uploaded to GitHub, and committed on-chain. Build in buffer time.
+- **Timing:** Submissions close 10 blocks before epoch end. Don't wait until the last minute — the chain must include your time-locked commitment before the cutoff. Build in buffer time.
 
 ---
 
@@ -304,11 +304,9 @@ Your submission is a single string: `<molecules>|<sequences>`. Use `~` as a plac
 
 1. **Generate** your nanobody sequences.
 2. **Format** them as a comma-separated list after the `|` delimiter.
-3. **Encrypt** the payload using Bittensor Drand Timelock (baseline miner code provides this).
-4. **Upload** the encrypted file to your public GitHub repo.
-5. **Commit** the GitHub path on-chain via `set_commitment()`.
+3. **Submit** one time-locked channel commitment with the baseline miner. The signing coldkey pays the channel burn and network fee.
 
-The validator fetches your file from GitHub, decrypts it, validates, scores, and ranks.
+The validator reads the revealed answer from the chain.
 
 ---
 
@@ -339,7 +337,7 @@ The validator fetches your file from GitHub, decrypts it, validates, scores, and
 2. **Screen locally** through both filter layers before submitting. Reject anything that might fail.
 3. **Rank your candidates** by simulated rank-sum scoring across all BoltzGen metrics. Pick the most well-rounded set.
 4. **Ensure diversity** against the leaderboard (Jaccard < 0.9 vs top 50).
-5. **Submit on time** with correct formatting. Double-check the `mol|seq` format, encryption, and GitHub upload. Baseline miner takes care of that.
+5. **Submit on time** with correct formatting. Double-check the `mol|seq` format, encryption, and on-chain inclusion. Baseline miner takes care of that.
 6. **Learn and iterate** each epoch. Track what works, refine your pipeline, and expand your design search space.
 
 Good luck!

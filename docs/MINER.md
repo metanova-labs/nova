@@ -12,7 +12,7 @@ Targets are announced approximately 24 hours before change on NOVA's Discord cha
 ---
 
 ## Competition flow:
-Competitions last for **361 blocks** and run continuously. Miner submissions must be timelock encrypted and uploaded to a public github repo. No submissions are accepted in the last 10 blocks of a competition.
+Competitions last for **361 blocks** and run continuously. Miners publish a time-locked answer directly on mechanism 0, channel 0. No submissions are accepted in the last 10 blocks of a competition.
 
 1. **Challenge parameters**  
    Each epoch, challenge parameters are derived from the **epoch start block hash** via the `get_challenge_params_from_blockhash()` function. This function returns:
@@ -29,21 +29,17 @@ Competitions last for **361 blocks** and run continuously. Miner submissions mus
    - **Small molecules**: one or more molecule ids from the combinatorial database available on `combinatorial_db/molecules.sqlite` (e.g. `rxn:3:49485:2099:70633`). Molecules must comply with the `molecule_requirements` section on `config/config.yaml`
    - **Nanobodies**: one or more amino-acid sequences that comply with the `nanobody_requirements` section on `config/config.yaml`.
 
-3. **Commitment and upload**  
-Functions for forming the payload string, encrypting contents and uploading responses to github are provided. Your github repo must be public and credentials need to be specified in your `.env` file.
-   - Payload string: `"{candidate_small_molecule}|{candidate_nanobody}"` (single `|` delimiter).
-   - If `num_molecules` or `num_sequences` > 1, values must be comma-separated.
-   - Payload is **encrypted** with Bittensor Drand Timelock for the miner’s UID and current block.
-   - Miner calls `set_commitment()` with a **commit string** pointing to the future file: `{github_path}/{hash}.txt` (hash = first 20 chars of SHA256 of encrypted content).
-   - The **encrypted content** (the literal that will be `literal_eval`’d on the validator) is base64-encoded and uploaded to GitHub at that path.
+3. **Native commitment**
 
-So: **chain = commitment (pointer)**; **GitHub = encrypted payload**. The validator uses the commitment to fetch and decrypt the payload, then runs validity and scoring.
+   Submit both components in one call to `Commitments.set_commitment_to`. The registered hotkey’s coldkey signs. The example miner sends at most one write each epoch. Each successful replacement also incurs the current burn and a transaction fee.
+
+   `neurons/commitments.py` prefixes the answer with `netuid:channel:start_block:hotkey|`, compresses the ASCII bytes with zlib, and encrypts them with `bittensor_drand.encrypt_at_round`. The answer including its prefix is limited to 2,048 bytes before compression and 1,024 encrypted bytes. The chain publishes the decrypted bytes in the channel’s reveal history.
 
 ---
 
 ## 2. Submission format (validator expectations)
 
-The decrypted string must parse as follows (see `commitments.parse_decrypted_submission`):
+After decompression and removal of the header, the answer uses this format.
 
 - **Format:** `mol1,mol2,...|seq1,seq2,...`
 - Exactly **one** `|` separating molecules from sequences.
@@ -58,7 +54,7 @@ Examples:
   mol|seq   ✅
   ~|seq     ✅
   mol|~     ✅
-  ~|~       Not sure why you would do that, but technically ✅
+  ~|~       Skipped by the example miner
 
   mol       ❌
   seq       ❌
@@ -161,7 +157,7 @@ Only **valid** submissions (per UID, per type) are scored. We strongly recommend
   The validator runs Boltz (and the inter-validator score-sharing pipeline). Per-target scores are stored in `score_dict[uid]["molecule_scores"]`. Then, if multiple targets are used, scores for each target will be combined with `calculate_scores_for_type(..., item_type="molecule")` to obtain final scores for each molecule.
   - Averages across targets per molecule, then sums across molecules to get `final_molecule_score`.
   - Averages across validator runs for robustness of non-deterministic results.
-  **Winner:** UID with best `final_molecule_score` (max or min by `config['boltz_mode']`). Ties broken by earliest `block_submitted`, then `push_time`, then UID.
+  **Winner:** UID with best `final_molecule_score` (max or min by `config['boltz_mode']`). Ties broken by earliest `block_submitted`, then UID.
 
 - **Nanobodies**  
   Boltzgen produces per-target, per-sequence scores. Instead of using raw scores, all miner designs are ranked per-metric (metrics and rank modes are listed on `config/boltzgen_config.yaml`). Final score for each sequence/target combination is the sum of all ranks obtained (you want your design to consistently rank high on all metrics). Then, `calculate_scores_for_type(..., item_type="nanobody")` does the same idea: per-sequence average across targets, then `final_nanobody_score`.  
@@ -197,7 +193,7 @@ From `config/config.yaml` and `config_loader.py`:
 
 ## 7. Summary
 
-- **Submission:** One string `molecules|sequences`, encrypted and uploaded; chain stores the GitHub path.
+- **Submission:** One time-locked channel commitment containing `molecules|sequences`.
 - **Validity:** Strict format (one `|`, no whitespace/non-ASCII), then molecule and nanobody rules above. One failure → no score for that UID for that type.
 - **Scoring:** Only valid submissions get Boltz/Boltzgen scores; validator aggregates to a final score per UID and selects the winner per type (with tie-breaking by block and time).
 

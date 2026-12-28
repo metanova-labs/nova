@@ -8,8 +8,8 @@ Validators are a core component of the NOVA subnet that evaluate miner submissio
 
 The validator operates in an epoch-based cycle:
 
-1. **Commitment Gathering**: Retrieves encrypted commitments from miners on-chain
-2. **Decryption**: Decrypts submissions using timelock encryption
+1. **Commitment Gathering**: Reads the last write block for each registered hotkey
+2. **Reveal**: Reads the chain’s time-lock reveals at the epoch boundary
 3. **Validation**: Validates molecules and nanobodies according to chemical/biological rules
 4. **Scoring**: Uses ML models (Boltz and Boltzgen) to score submissions against target proteins
 5. **Ranking**: Calculates final scores and determines winners
@@ -30,14 +30,10 @@ Configuration and initialization:
 - `get_config()`: Parses command-line arguments and loads configuration
 - `setup_logging()`: Configures Bittensor logging to file
 - `check_registration()`: Verifies validator is registered on subnet
-- `setup_github_auth()`: Sets up GitHub API authentication
 
 #### `commitments.py`
-Handles retrieval and decryption of miner submissions:
-- `get_commitments()`: Retrieves commitments from blockchain
-- `decrypt_submissions()`: Fetches encrypted data from GitHub and decrypts
-- `gather_and_decrypt_commitments()`: Main function orchestrating the process
-- `parse_decrypted_submission()`: Parses decrypted submission format
+- `gather_commitments()` reads channel 0 at the epoch boundary.
+- `neurons.commitments.decode_answer()` verifies the owner and epoch before parsing the answer.
 
 #### `molecule_validity.py`
 Validates molecular submissions:
@@ -67,7 +63,7 @@ Validates nanobody (protein sequence) submissions:
 Score calculation and winner determination:
 - `calculate_scores_for_type()`: Aggregates scores for molecules or nanobodies
 - `determine_winner()`: Determines winning UID based on final scores
-- Handles tie-breaking using block submission time and push timestamps
+- Handles tie-breaking using the original submission block and UID
 
 #### `weights.py`
 Weight setting on Bittensor network:
@@ -100,9 +96,6 @@ Required in `.env` file:
 # Network configuration
 SUBTENSOR_NETWORK="wss://entrypoint-finney.opentensor.ai:443"  # or your local node
 
-# GitHub authentication (optional but recommended)
-GITHUB_TOKEN="your_personal_access_token"
-
 # Validator API key (for monitoring and score sharing, not needed in test_mode)
 VALIDATOR_API_KEY="your_api_key"
 
@@ -120,7 +113,7 @@ python3 neurons/validator/validator.py \
   --wallet.name <wallet_name> \
   --wallet.hotkey <hotkey_name> \
   --test_mode \                    # Optional: run without setting weights
-  --local_input_file <path> \      # Optional: use local file instead of chain - for testing purposes
+  --local_input_file <path> \      # Optional: use a local file with --test_mode
   --logging.debug                  # Logging level (debug recommended)
 ```
 
@@ -239,15 +232,13 @@ Examples:
   - `allowed_v` and `allowed_cdr3_length` are passed into `validate_nanobodies()`
 
 ### 3. Commitment Gathering
-- Retrieves commitments from blockchain for all miners
-- Filters by submission block (must be within epoch window)
-- Excludes submissions too close to epoch end (< 10 blocks to epoch end)
+- At the epoch boundary, read `ChannelLastCommitment` for mechanism 0, channel 0 using the metagraph at that block.
+- For the current 361-block schedule, accepted write offsets are 1 through 350. A later write replaces the previous entry.
 
-### 4. Decryption
-- Fetches encrypted submissions from GitHub
-- Decrypts using timelock encryption (used to prevent miners from copying each other's submissions before epoch ends)
-- Parses submission format: `molecule1,molecule2|sequence1,sequence2`
-- Character ~ burns submission for either molecules or sequences
+### 4. Reveal
+- Read `ChannelRevealedCommitments` at the same block hash. Require exactly one reveal at offsets 351 through 361 inclusive.
+- Verify the subnet, channel, epoch start block and hotkey in the decompressed answer. Skip missing, ambiguous or malformed answers.
+- Use the original write block for ranking. The chain handles decryption.
 
 ### 5. Validation
 - **Molecules**: Validates SMILES, checks duplicates, reaction compatibility, minimum required entropy if num_molecules > 1.
@@ -261,7 +252,7 @@ Examples:
 ### 7. Ranking
 - Calculates final scores for each UID
 - Determines winners based on scoring mode (max/min)
-- Tie-breaking: earliest block submission, then push timestamp
+- Tie-breaking: earliest block submission, then UID
 
 ### 8. Weight Setting
 - Sets weights on-chain:
@@ -346,7 +337,7 @@ Validators can automatically update from GitHub:
 
 When modifying validator code:
 1. Test changes in test mode first
-2. Ensure backward compatibility with existing submissions
+2. Verify the native commitment round trip
 3. Update documentation for new features
 4. Follow existing code style and patterns
 5. Add appropriate error handling

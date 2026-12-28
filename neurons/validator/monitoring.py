@@ -43,7 +43,6 @@ def monitor_validator(score_dict, metagraph, current_epoch, current_block, valid
                     "hotkey": metagraph.hotkeys[uid] if uid < len(metagraph.hotkeys) else "unknown",
                     "final_score": data['final_score'],
                     "blocks_elapsed": (data.get('block_submitted', 0) % 361),
-                    "push_time": data.get('push_time', ''),
                     "winner": uid == winning_uid
                 })
         

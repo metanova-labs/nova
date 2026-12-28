@@ -1,5 +1,4 @@
 import math
-import datetime
 from typing import Optional
 
 import bittensor as bt
@@ -84,14 +83,6 @@ def calculate_scores_for_type(
 
     return score_dict
 
-def _parse_timestamp(ts: str, uid: int) -> datetime.datetime:
-    try:
-        return datetime.datetime.fromisoformat(ts.replace('Z', '+00:00'))
-    except Exception as e:
-        bt.logging.warning(f"Failed to parse timestamp '{ts}' for UID={uid}: {e}")
-        return datetime.datetime.max.replace(tzinfo=datetime.timezone.utc)
-
-
 def _block_or_inf(block) -> float:
     """Treat missing/None block_submitted as +inf so it loses tie-breakers."""
     if block is None:
@@ -162,11 +153,11 @@ def rank_uids(
     omitted from the result.
 
     Tie-breaking:
-      * molecules: ``block_submitted`` -> ``push_time`` -> ``uid``.
+      * molecules: ``block_submitted`` -> ``uid``.
       * nanobodies: confidence rank -> physical interaction rank ->
         developability rank (each computed by summing ``{category}_rank_sum``
         from ``per_nanobody_components`` across the UID's seq/target pairs;
-        lower is better) -> ``block_submitted`` -> ``push_time`` -> ``uid``.
+        lower is better) -> ``block_submitted`` -> ``uid``.
     """
     if item_type == "molecule":
         mode = _config_get(config, 'boltz_mode', 'max')
@@ -210,7 +201,6 @@ def rank_uids(
             primary,
             *category_scores,
             _block_or_inf(data.get('block_submitted')),
-            _parse_timestamp(data.get('push_time', '') or '', uid),
             uid,
         )
 
