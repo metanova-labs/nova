@@ -57,6 +57,13 @@ _DEFAULT_WORKER_VRAM_MIB = 6000
 # to take still reads as free -- so a burst of retries admitted against that
 # same reading throws an OOM.
 _VRAM_SETTLE_S = 90.0
+# Dynamic GPU spillover: when Boltz is pinned to a subset of GPUs (for example
+# NOVA_BOLTZ_GPUS=0,0,0,0,0,0 while BoltzGen runs on GPU 1), sub-sharding Boltz
+# into a FIFO queue lets freed GPU(s) join as soon as BoltzGen exits -- avoiding
+# co-resident OOM during BoltzGen while putting idle GPUs to work on the Boltz
+# tail. Set NOVA_BOLTZ_SPILLOVER=0 to disable.
+_DEFAULT_SPILLOVER_WAVES = 8
+_MIN_MOLS_PER_SPILLOVER_SHARD = 5
 
 
 def _worker_vram_mib() -> int:
@@ -251,6 +258,44 @@ def _max_retries() -> int:
         return _DEFAULT_MAX_RETRIES
 
 
+def _count_unique_molecules(valid_molecules_by_uid: dict) -> int:
+    """Count distinct candidate SMILES across all validated UIDs."""
+    return len({
+        s
+        for data in (valid_molecules_by_uid or {}).values()
+        for s in ((data or {}).get("smiles") or ())
+    })
+
+
+def _spillover_waves(n_unique_mols: int, num_shards: int, has_spillover_gpus: bool) -> int:
+    """Number of Boltz shard waves to queue when non-Boltz GPUs can join later.
+
+    Returns 1 (identical to static sharding) when spillover is disabled, no
+    other GPU exists to spill onto, or the epoch has too few unique molecules
+    to benefit from sub-sharding.
+    """
+    if not has_spillover_gpus or num_shards < 1 or n_unique_mols <= 0:
+        return 1
+    enabled = os.environ.get("NOVA_BOLTZ_SPILLOVER", "1").strip().lower()
+    if enabled in ("0", "false", "no", "off"):
+        return 1
+    raw = os.environ.get("NOVA_BOLTZ_SPILLOVER_WAVES")
+    if not raw:
+        max_waves = _DEFAULT_SPILLOVER_WAVES
+    else:
+        try:
+            max_waves = max(1, int(raw))
+        except ValueError:
+            bt.logging.warning(
+                f"Ignoring non-integer NOVA_BOLTZ_SPILLOVER_WAVES={raw!r}; "
+                f"using {_DEFAULT_SPILLOVER_WAVES}."
+            )
+            max_waves = _DEFAULT_SPILLOVER_WAVES
+    if max_waves <= 1:
+        return 1
+    return min(max_waves, max(1, n_unique_mols // (num_shards * _MIN_MOLS_PER_SPILLOVER_SHARD)))
+
+
 def _worker_tmp_dir(kind: str, shard_id: int, num_shards: int) -> str | None:
     """Scratch directory a worker of this kind owns, or None if it has none.
 
@@ -270,7 +315,10 @@ def _worker_tmp_dir(kind: str, shard_id: int, num_shards: int) -> str | None:
 
 def _run_workers(ctx, specs: list, deadline_s: float | None = None,
                  gpu_pools: dict | None = None,
-                 max_retries: int | None = None) -> list:
+                 max_retries: int | None = None,
+                 max_concurrent_by_gpu: dict | None = None,
+                 locked_gpus: set | None = None,
+                 spillover_gpus: list | None = None) -> list:
     """Run (gpu_id, payload, kind, shard_id, num_shards) specs concurrently.
 
     Every worker gets its own one-way pipe rather than sharing one Queue. A
@@ -293,14 +341,24 @@ def _run_workers(ctx, specs: list, deadline_s: float | None = None,
 
     ``gpu_pools`` maps kind -> candidate GPU ids; a retry goes to the least
     loaded of them rather than back to the GPU that just failed.
+
+    When ``max_concurrent_by_gpu`` is provided, Boltz specs beyond initial GPU
+    capacity wait in a FIFO queue and are dispatched as slots free up. GPUs in
+    ``locked_gpus`` (e.g. a GPU running BoltzGen) are withheld from Boltz until
+    all non-Boltz workers on that GPU exit, at which point GPUs in
+    ``spillover_gpus`` are unlocked and admitted subject to VRAM availability.
     """
-    gpu_pools = gpu_pools or {}
+    gpu_pools = {k: list(v) for k, v in (gpu_pools or {}).items()}
     if max_retries is None:
         max_retries = _max_retries()
+    cap_by_gpu = dict(max_concurrent_by_gpu or {})
+    locked = set(locked_gpus or ())
+    spill_set = set(spillover_gpus or ())
 
     all_procs = []
     pending = {}  # recv conn -> worker info
     deferred = []  # retries waiting for GPU capacity
+    queued = collections.deque()  # boltz specs waiting for an open GPU slot
     results = []
     # Successful wall times per kind, used to price a retry against the budget.
     durations: dict[str, list[float]] = {}
@@ -348,6 +406,10 @@ def _run_workers(ctx, specs: list, deadline_s: float | None = None,
         Returns (gpu_id, free_mib) with free_mib None when memory is unreadable.
         """
         pool = gpu_pools.get(kind) or [fallback]
+        if kind == "boltz" and locked:
+            unlocked = [g for g in pool if g not in locked]
+            if unlocked:
+                pool = unlocked
         seen = list(dict.fromkeys(pool))  # dedupes a weighted pool like 0,0,1,0,1
         if free is None:
             free = _gpu_free_mib()
@@ -469,10 +531,85 @@ def _run_workers(ctx, specs: list, deadline_s: float | None = None,
             _spawn(gpu, info["payload"], info["kind"], info["shard_id"],
                    info["num_shards"], info["attempt"] + 1)
 
-    for gpu_id, payload, kind, shard_id, num_shards in specs:
-        _spawn(gpu_id, payload, kind, shard_id, num_shards, attempt=1)
+    def _unlock_freed_gpus() -> None:
+        """Unlock GPUs once all non-Boltz work (e.g. BoltzGen) on them has exited."""
+        if not locked:
+            return
+        busy_non_boltz = set()
+        for info in pending.values():
+            if info["kind"] != "boltz":
+                busy_non_boltz.add(info["gpu"])
+        for entry in deferred:
+            if entry["info"]["kind"] != "boltz":
+                busy_non_boltz.add(entry["info"]["gpu"])
+                busy_non_boltz.update(gpu_pools.get(entry["info"]["kind"], ()))
+        for g in sorted(locked):
+            if g in busy_non_boltz:
+                continue
+            locked.discard(g)
+            if g in spill_set:
+                boltz_pool = gpu_pools.setdefault("boltz", [])
+                if g not in boltz_pool:
+                    boltz_pool.append(g)
+                if g not in cap_by_gpu:
+                    cap_by_gpu[g] = max(cap_by_gpu.values(), default=1)
+                bt.logging.info(
+                    f"GPU {g} freed after non-Boltz inference finished; unlocking for "
+                    f"Boltz spillover ({len(queued)} queued shard(s) remaining)."
+                )
 
-    while pending or deferred:
+    def _admit_queued() -> None:
+        """Launch queued Boltz shards onto unlocked GPUs with available slots."""
+        _unlock_freed_gpus()
+        if not queued:
+            return
+        candidates = [
+            g for g in dict.fromkeys(gpu_pools.get("boltz", ()))
+            if g not in locked and cap_by_gpu.get(g, 0) > 0
+        ]
+        if not candidates:
+            return
+        active = collections.Counter(
+            info["gpu"] for info in pending.values() if info["kind"] == "boltz"
+        )
+        need = _worker_vram_mib()
+        need_vram_check = bool(need) and any(
+            g in spill_set and active[g] < cap_by_gpu[g] for g in candidates
+        )
+        free_now = _gpu_free_mib() if need_vram_check else {}
+        reserved = _reserved_mib(need) if free_now else {}
+        while queued:
+            eligible = []
+            for g in candidates:
+                if active[g] >= cap_by_gpu[g]:
+                    continue
+                if g in spill_set and need and g in free_now:
+                    if free_now[g] - reserved.get(g, 0) < need:
+                        continue
+                eligible.append(g)
+            if not eligible:
+                break
+            # Prefer the least-loaded eligible GPU so newly unlocked spillover
+            # GPUs fill immediately alongside primary GPUs.
+            chosen = min(eligible, key=lambda g: (active[g], candidates.index(g)))
+            _, payload, kind, shard_id, num_shards = queued.popleft()
+            _spawn(chosen, payload, kind, shard_id, num_shards, attempt=1)
+            active[chosen] += 1
+            if chosen in spill_set and need and chosen in free_now:
+                reserved[chosen] = reserved.get(chosen, 0) + need
+
+    if cap_by_gpu:
+        for spec in specs:
+            if spec[2] == "boltz":
+                queued.append(spec)
+            else:
+                _spawn(*spec, attempt=1)
+        _admit_queued()
+    else:
+        for gpu_id, payload, kind, shard_id, num_shards in specs:
+            _spawn(gpu_id, payload, kind, shard_id, num_shards, attempt=1)
+
+    while pending or deferred or queued:
         timeout = _POLL_INTERVAL_S
         if t_deadline is not None:
             remaining = t_deadline - time.monotonic()
@@ -480,12 +617,14 @@ def _run_workers(ctx, specs: list, deadline_s: float | None = None,
                 break
             timeout = min(timeout, remaining)
 
+        _unlock_freed_gpus()
         _admit_deferred()
+        _admit_queued()
 
         if not pending:
-            # Nothing running, but a retry is still waiting on capacity. Sleep
-            # instead of spinning; the deadline check above bounds the wait.
-            if deferred:
+            # Nothing running, but a retry or spillover shard is still waiting on
+            # capacity. Sleep instead of spinning; the deadline check bounds it.
+            if deferred or queued:
                 time.sleep(min(timeout, _POLL_INTERVAL_S))
             continue
 
@@ -509,6 +648,7 @@ def _run_workers(ctx, specs: list, deadline_s: float | None = None,
                 conn.close()
 
             if r.get("ok"):
+                _reap(info["proc"])
                 durations.setdefault(info["kind"], []).append(
                     time.monotonic() - info["t_start"]
                 )
@@ -516,7 +656,23 @@ def _run_workers(ctx, specs: list, deadline_s: float | None = None,
                 # Superseded: only the last attempt for a shard reaches results,
                 # so callers still see exactly one entry per spec.
                 continue
+            else:
+                _reap(info["proc"])
             results.append(r)
+
+    if queued:
+        bt.logging.error(
+            f"{len(queued)} queued boltz shard(s) never started before "
+            f"{deadline_s:.0f}s deadline."
+        )
+        while queued:
+            gpu_id, _, kind, shard_id, _ = queued.popleft()
+            results.append(
+                _failed_result(
+                    {"gpu": gpu_id, "shard_id": shard_id, "kind": kind},
+                    f"queued shard never started before {deadline_s:.0f}s deadline",
+                )
+            )
 
     for entry in deferred:
         # Queued but never admitted: the deadline expired while it waited for a
@@ -801,10 +957,40 @@ def main(valid_molecules_by_uid: dict, valid_nanobodies_by_uid: dict, score_dict
                     f"{','.join(str(x) for x in range(num_gpus))})."
                 )
 
+    spillover_gpus = (
+        [
+            g for g in dict.fromkeys(boltzgen_gpus)
+            if g not in set(boltz_gpus) and 0 <= g < num_gpus
+        ]
+        if (run_boltz and run_boltzgen and num_gpus >= 2)
+        else []
+    )
+    n_unique_mols = _count_unique_molecules(valid_molecules_by_uid) if run_boltz else 0
+    waves = (
+        _spillover_waves(n_unique_mols, num_shards, has_spillover_gpus=bool(spillover_gpus))
+        if run_boltz
+        else 1
+    )
+    total_boltz_shards = num_shards * waves
+    cap_by_gpu = None
+    locked_gpus = None
+    if run_boltz and waves > 1:
+        cap_by_gpu = dict(
+            collections.Counter(boltz_gpus[s % len(boltz_gpus)] for s in range(num_shards))
+        )
+        locked_gpus = set(boltzgen_gpus) & set(spillover_gpus)
+        bt.logging.info(
+            f"Boltz spillover enabled: splitting {n_unique_mols} unique molecules into "
+            f"{total_boltz_shards} shards ({waves} waves x {num_shards} slots); "
+            f"GPU(s) {spillover_gpus} will join once BoltzGen finishes."
+        )
+
     specs = []
     if run_boltz:
-        for s in range(num_shards):
-            specs.append((boltz_gpus[s % len(boltz_gpus)], payload_boltz, "boltz", s, num_shards))
+        for s in range(total_boltz_shards):
+            specs.append(
+                (boltz_gpus[s % len(boltz_gpus)], payload_boltz, "boltz", s, total_boltz_shards)
+            )
     if run_boltzgen:
         specs.append((boltzgen_gpus[0], payload_boltzgen, "boltzgen", 0, 1))
 
@@ -812,15 +998,24 @@ def main(valid_molecules_by_uid: dict, valid_nanobodies_by_uid: dict, score_dict
     retries = _max_retries()
     gpu_pools = {"boltz": boltz_gpus, "boltzgen": boltzgen_gpus}
     bt.logging.info(
-        f"Launching {len(specs)} workers: boltz shards={num_shards if run_boltz else 0} "
+        f"Launching {len(specs)} workers: boltz shards={total_boltz_shards if run_boltz else 0} "
+        f"(max_concurrent={num_shards if run_boltz else 0}) "
         f"on GPUs {boltz_gpus if run_boltz else []}, "
         f"boltzgen on GPUs {boltzgen_gpus[:1] if run_boltzgen else []}, "
         f"deadline={f'{deadline_s:.0f}s' if deadline_s else 'none'}, "
         f"max_retries={retries}"
     )
 
-    results = _run_workers(ctx, specs, deadline_s=deadline_s,
-                           gpu_pools=gpu_pools, max_retries=retries)
+    results = _run_workers(
+        ctx,
+        specs,
+        deadline_s=deadline_s,
+        gpu_pools=gpu_pools,
+        max_retries=retries,
+        max_concurrent_by_gpu=cap_by_gpu,
+        locked_gpus=locked_gpus,
+        spillover_gpus=spillover_gpus if waves > 1 else None,
+    )
     boltz_results = [r for r in results if r.get("shard_id") is not None
                      and r.get("gpu") is not None and "per_molecule_components" in r]
     boltzgen_results = [r for r in results if "per_nanobody_components" in r]
@@ -828,10 +1023,10 @@ def main(valid_molecules_by_uid: dict, valid_nanobodies_by_uid: dict, score_dict
     if run_boltz:
         # Count shards that came back with scores, not shards that came back.
         produced = [r for r in boltz_results if r.get("final_boltz_scores")]
-        lost = num_shards - len(produced)
+        lost = total_boltz_shards - len(produced)
         if lost > 0:
             bt.logging.error(
-                f"{lost} of {num_shards} boltz shards produced no results. "
+                f"{lost} of {total_boltz_shards} boltz shards produced no results. "
                 f"Every molecule assigned to them scores as a sentinel, which "
                 f"makes the affected UIDs unrankable."
             )
@@ -844,7 +1039,7 @@ def main(valid_molecules_by_uid: dict, valid_nanobodies_by_uid: dict, score_dict
     if run_boltzgen and boltzgen_results and boltzgen_results[0].get("ok"):
         per_nanobody_components = boltzgen_results[0].get("per_nanobody_components")
 
-    _log_inference_summary(results, num_shards)
+    _log_inference_summary(results, total_boltz_shards)
 
     boltz = BoltzResult(per_molecule_components, unique_molecules) if run_boltz else None
     boltzgen = BoltzgenResult(per_nanobody_components or {}, None) if run_boltzgen else None
